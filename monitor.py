@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from email.mime.text import MIMEText
+from html import unescape
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -51,6 +52,21 @@ DWTNBK_ADDRESS = "67 Prince Street, Brooklyn, NY 11201"
 LEFRAK_API_URL = "https://www.lefrakcity.com/ajax/getunitlist.asp"
 LEFRAK_PAGE_URL = "https://www.lefrakcity.com/apartments-for-rent-queens-nyc/"
 LEFRAK_CITY_STATE_ZIP = "Corona, NY 11373"
+
+# Rose Associates buildings embed a server-rendered availability widget
+# (availability.rosenyc.com/availability/<code>/): a plain GET returns an HTML
+# table with one row per unit, no JS needed. Each building has its own code
+# (the iframe src on its "check availability" page), so adding another Rose
+# building is one entry here.
+ROSE_AVAILABILITY_URL = "https://availability.rosenyc.com/availability/{code}/"
+ROSE_PROPERTIES = [
+    {
+        "code": "mgpgqlij",
+        "name": "The Alexander",
+        "address": "61-55 Junction Boulevard, Rego Park, NY 11374",
+        "page": "https://alexanderregopark.com/check-availability/",
+    },
+]
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -184,12 +200,63 @@ def fetch_lefrak_units():
     return units
 
 
+def _rose_cell(row, label):
+    m = re.search(rf'<td[^>]*data-label="{label}"[^>]*>(.*?)</td>', row, re.S)
+    return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", m.group(1)))).strip() if m else ""
+
+
+def fetch_rose_units():
+    units = []
+    for prop in ROSE_PROPERTIES:
+        req = urllib.request.Request(
+            ROSE_AVAILABILITY_URL.format(code=prop["code"]),
+            headers={"User-Agent": USER_AGENT, "Referer": prop["page"]},
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"rose {prop['code']}: unexpected status {resp.status}")
+            page = resp.read().decode("utf-8", "replace")
+        # A building with nothing available still renders the units table, so
+        # a missing table means the page changed, not that it's fully leased.
+        if '<table class="units"' not in page:
+            raise RuntimeError(f"rose {prop['code']}: units table not found, page structure likely changed")
+        for row in re.findall(r"<tr[^>]*>(.*?)</tr>", page, re.S):
+            m_id = re.search(r'href="#unit(\d+)"', row)
+            if not m_id:
+                continue  # header rows and the per-unit detail popups
+            unit = _rose_cell(row, "Unit")
+            m_price = re.search(r"\$([\d,]+)", _rose_cell(row, "Rent"))
+            beds_text = _rose_cell(row, "Bedroom")
+            m_beds = re.match(r"(\d+)", beds_text)
+            if not (unit and m_price and (beds_text == "Studio" or m_beds)):
+                continue
+            m_baths = re.match(r"([\d.]+)", _rose_cell(row, "Bathroom"))
+            m_sqft = re.match(r"([\d,]+)", _rose_cell(row, "SqFt"))
+            avail = None
+            m_date = re.match(r"(\d{1,2})/(\d{1,2})/(\d{4})$", _rose_cell(row, "Availability"))
+            if m_date:
+                avail = f"{m_date.group(3)}-{int(m_date.group(1)):02d}-{int(m_date.group(2)):02d}"
+            units.append({
+                "unitSpk": f"rose-{m_id.group(1)}",
+                "property": {"name": prop["name"]},
+                "unitNumber": unit,
+                "price": int(m_price.group(1).replace(",", "")),
+                "bedrooms": 0 if beds_text == "Studio" else int(m_beds.group(1)),
+                "bathrooms": (lambda b: int(b) if b.is_integer() else b)(float(m_baths.group(1))) if m_baths else None,
+                "sqft": int(m_sqft.group(1).replace(",", "")) if m_sqft else None,
+                "building": {"address": prop["address"]},
+                "availableDate": avail,
+            })
+    return units
+
+
 # Prefixes used for unitSpk on units from the scraped single-building sites
 # (as opposed to numeric-only unitSpk values from the Stuy Town feed) -- used
 # to scope delisting checks per-source, see sync_to_supabase.
 SCRAPED_SOURCE_PREFIXES = {
     "dwtnbk": "dwtnbk-",
     "lefrak": "lefrak-",
+    "rose": "rose-",
 }
 
 
@@ -273,6 +340,7 @@ LISTING_PAGE_URLS = {
     "Parker Towers": "https://www.parkertowers.com/nyc-apartments-for-rent",
     "DWTN Brooklyn": "https://dwtnbk.com",
     "LeFrak City": LEFRAK_PAGE_URL,
+    **{p["name"]: p["page"] for p in ROSE_PROPERTIES},
 }
 
 
@@ -507,6 +575,7 @@ def main():
         ("stuytown", lambda: fetch_units().get("unitModels", [])),
         ("dwtnbk", fetch_dwtnbk_units),
         ("lefrak", fetch_lefrak_units),
+        ("rose", fetch_rose_units),
     ]
     def timed_fetch(name, fn):
         with timed(f"fetch.{name}"):
