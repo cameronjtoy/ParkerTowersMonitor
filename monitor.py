@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from email.mime.text import MIMEText
+from html import unescape
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -32,15 +33,13 @@ LOG_PATH = BASE_DIR / "monitor.log"
 # always comes back in one page.
 API_URL = "https://units.stuytown.com/api/units?page=0&itemsOnPage=500"
 
-# Both of these are single-building sites (not part of the Stuy Town feed)
-# that render their availability table server-side via WordPress's own REST
+# DWTN Brooklyn is a single-building site (not part of the Stuy Town feed)
+# that renders its availability table server-side via WordPress's own REST
 # API -- fetching wp-json/wp/v2/pages/<id> returns the same rendered HTML as
 # the page itself, without needing a JS-executing browser, so a plain
 # urllib GET + regex is enough (the table markup isn't present in the raw
 # page HTML at all -- it's injected client-side -- but the REST endpoint
 # returns the server-rendered version of the same block).
-MIRAMAR_API_URL = "https://rentmiramar.com/wp-json/wp/v2/pages/31"
-MIRAMAR_ADDRESS = "407 West 206th Street, New York, NY 10034"
 DWTNBK_API_URL = "https://dwtnbk.com/wp-json/wp/v2/pages/268"
 DWTNBK_ADDRESS = "67 Prince Street, Brooklyn, NY 11201"
 
@@ -53,6 +52,21 @@ DWTNBK_ADDRESS = "67 Prince Street, Brooklyn, NY 11201"
 LEFRAK_API_URL = "https://www.lefrakcity.com/ajax/getunitlist.asp"
 LEFRAK_PAGE_URL = "https://www.lefrakcity.com/apartments-for-rent-queens-nyc/"
 LEFRAK_CITY_STATE_ZIP = "Corona, NY 11373"
+
+# Rose Associates buildings embed a server-rendered availability widget
+# (availability.rosenyc.com/availability/<code>/): a plain GET returns an HTML
+# table with one row per unit, no JS needed. Each building has its own code
+# (the iframe src on its "check availability" page), so adding another Rose
+# building is one entry here.
+ROSE_AVAILABILITY_URL = "https://availability.rosenyc.com/availability/{code}/"
+ROSE_PROPERTIES = [
+    {
+        "code": "mgpgqlij",
+        "name": "The Alexander",
+        "address": "61-55 Junction Boulevard, Rego Park, NY 11374",
+        "page": "https://alexanderregopark.com/check-availability/",
+    },
+]
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -101,32 +115,6 @@ def fetch_wp_page_html(api_url):
             raise RuntimeError(f"unexpected status {resp.status}")
         data = json.load(resp)
         return data["content"]["rendered"]
-
-
-def fetch_miramar_units():
-    html = fetch_wp_page_html(MIRAMAR_API_URL)
-    pattern = re.compile(
-        r'<div class="td residence">([^<]+)</div>\s*'
-        r'<div class="td rent">\$([\d,]+)</div>\s*'
-        r'<div class="td bedrooms">(\d+)</div>\s*'
-        r'<div class="td bathrooms">(\d+)</div>'
-    )
-    units = []
-    for unit_number, price, beds, baths in pattern.findall(html):
-        units.append({
-            "unitSpk": f"miramar-{unit_number}",
-            "property": {"name": "Miramar"},
-            "unitNumber": unit_number,
-            "price": int(price.replace(",", "")),
-            "bedrooms": int(beds),
-            "bathrooms": int(baths),
-            "sqft": None,
-            "building": {"address": MIRAMAR_ADDRESS},
-            "availableDate": None,
-        })
-    if not units:
-        raise RuntimeError("miramar: parsed 0 units, page structure likely changed")
-    return units
 
 
 def fetch_dwtnbk_units():
@@ -205,10 +193,60 @@ def fetch_lefrak_units():
             "building": {"address": f"{m_addr.group(1)}, {LEFRAK_CITY_STATE_ZIP}"},
             "availableDate": None,
         })
-    # Unlike Miramar/DWTN, an empty result here is plausible on any given
+    # Unlike DWTN, an empty result here is plausible on any given
     # day (current availability runs a handful of units across a huge
     # complex, and a prior check confirmed page 2 legitimately returns
     # nothing) -- so this doesn't raise on zero the way those two do.
+    return units
+
+
+def _rose_cell(row, label):
+    m = re.search(rf'<td[^>]*data-label="{label}"[^>]*>(.*?)</td>', row, re.S)
+    return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", m.group(1)))).strip() if m else ""
+
+
+def fetch_rose_units():
+    units = []
+    for prop in ROSE_PROPERTIES:
+        req = urllib.request.Request(
+            ROSE_AVAILABILITY_URL.format(code=prop["code"]),
+            headers={"User-Agent": USER_AGENT, "Referer": prop["page"]},
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"rose {prop['code']}: unexpected status {resp.status}")
+            page = resp.read().decode("utf-8", "replace")
+        # A building with nothing available still renders the units table, so
+        # a missing table means the page changed, not that it's fully leased.
+        if '<table class="units"' not in page:
+            raise RuntimeError(f"rose {prop['code']}: units table not found, page structure likely changed")
+        for row in re.findall(r"<tr[^>]*>(.*?)</tr>", page, re.S):
+            m_id = re.search(r'href="#unit(\d+)"', row)
+            if not m_id:
+                continue  # header rows and the per-unit detail popups
+            unit = _rose_cell(row, "Unit")
+            m_price = re.search(r"\$([\d,]+)", _rose_cell(row, "Rent"))
+            beds_text = _rose_cell(row, "Bedroom")
+            m_beds = re.match(r"(\d+)", beds_text)
+            if not (unit and m_price and (beds_text == "Studio" or m_beds)):
+                continue
+            m_baths = re.match(r"([\d.]+)", _rose_cell(row, "Bathroom"))
+            m_sqft = re.match(r"([\d,]+)", _rose_cell(row, "SqFt"))
+            avail = None
+            m_date = re.match(r"(\d{1,2})/(\d{1,2})/(\d{4})$", _rose_cell(row, "Availability"))
+            if m_date:
+                avail = f"{m_date.group(3)}-{int(m_date.group(1)):02d}-{int(m_date.group(2)):02d}"
+            units.append({
+                "unitSpk": f"rose-{m_id.group(1)}",
+                "property": {"name": prop["name"]},
+                "unitNumber": unit,
+                "price": int(m_price.group(1).replace(",", "")),
+                "bedrooms": 0 if beds_text == "Studio" else int(m_beds.group(1)),
+                "bathrooms": (lambda b: int(b) if b.is_integer() else b)(float(m_baths.group(1))) if m_baths else None,
+                "sqft": int(m_sqft.group(1).replace(",", "")) if m_sqft else None,
+                "building": {"address": prop["address"]},
+                "availableDate": avail,
+            })
     return units
 
 
@@ -216,9 +254,9 @@ def fetch_lefrak_units():
 # (as opposed to numeric-only unitSpk values from the Stuy Town feed) -- used
 # to scope delisting checks per-source, see sync_to_supabase.
 SCRAPED_SOURCE_PREFIXES = {
-    "miramar": "miramar-",
     "dwtnbk": "dwtnbk-",
     "lefrak": "lefrak-",
+    "rose": "rose-",
 }
 
 
@@ -300,9 +338,9 @@ def supabase_request(config, method, path, body=None, extra_headers=None):
 # text without a link rather than a link to the wrong building's site.
 LISTING_PAGE_URLS = {
     "Parker Towers": "https://www.parkertowers.com/nyc-apartments-for-rent",
-    "Miramar": "https://rentmiramar.com",
     "DWTN Brooklyn": "https://dwtnbk.com",
     "LeFrak City": LEFRAK_PAGE_URL,
+    **{p["name"]: p["page"] for p in ROSE_PROPERTIES},
 }
 
 
@@ -440,7 +478,7 @@ def notify_subscribers_per_threshold(config, units):
 
 
 # The Stuy Town feed alone normally returns ~230-240 units; combined with
-# Miramar/DWTN Brooklyn the merged list is normally ~250-280. If a run comes
+# DWTN Brooklyn and LeFrak City the merged list is normally a bit more. If a run comes
 # back with suspiciously few (e.g. the main feed failed and only the small
 # scraped sites came through), treat it as a likely transient/partial
 # response rather than trusting it enough to count misses against everything
@@ -535,9 +573,9 @@ def main():
     # merged in this fixed order to keep unit ordering identical to before.
     fetchers = [
         ("stuytown", lambda: fetch_units().get("unitModels", [])),
-        ("miramar", fetch_miramar_units),
         ("dwtnbk", fetch_dwtnbk_units),
         ("lefrak", fetch_lefrak_units),
+        ("rose", fetch_rose_units),
     ]
     def timed_fetch(name, fn):
         with timed(f"fetch.{name}"):
@@ -554,7 +592,7 @@ def main():
                 logging.error("%s fetch failed: %s", name, e)
                 failed_sources.add(name)
 
-    if len(failed_sources) == 4:
+    if len(failed_sources) == len(fetchers):
         logging.error("all sources failed, nothing to do this run")
         return
 
