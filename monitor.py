@@ -553,7 +553,109 @@ def sync_to_supabase(config, units, failed_sources=frozenset()):
         logging.error("supabase sync failed: %s", e)
 
 
+def fetch_all_units():
+    """Fetch every source concurrently. Returns (units, failed_sources, n_sources).
+
+    Results are merged in the fixed order below so unit ordering is stable.
+    """
+    fetchers = [
+        ("stuytown", lambda: fetch_units().get("unitModels", [])),
+        ("dwtnbk", fetch_dwtnbk_units),
+        ("lefrak", fetch_lefrak_units),
+        ("rose", fetch_rose_units),
+    ]
+
+    def timed_fetch(name, fn):
+        with timed(f"fetch.{name}"):
+            return fn()
+
+    failed_sources = set()
+    units = []
+    with timed("fetch.total"), ThreadPoolExecutor(max_workers=len(fetchers)) as pool:
+        futures = [(name, pool.submit(timed_fetch, name, fn)) for name, fn in fetchers]
+        for name, fut in futures:
+            try:
+                units += fut.result()
+            except Exception as e:
+                logging.error("%s fetch failed: %s", name, e)
+                failed_sources.add(name)
+    return units, failed_sources, len(fetchers)
+
+
+TEST_SMS_COUNT = 3
+
+
+def mask_phone(phone):
+    # Actions logs on this public repo are readable by anyone: last 4 digits only.
+    return "***-***-" + phone[-4:]
+
+
+def send_test_texts(config, phone):
+    """Send a few "TEST:" texts to one existing subscriber, built from current
+    listings, through the same SMTP path as real alerts.
+
+    Used from the workflow's manual `test_sms_phone` input to check delivery.
+    Writes nothing: no subscriber_notifications rows, no listings sync, so real
+    alerts are unaffected. Only texts numbers already in `subscribers`.
+    """
+    if not re.fullmatch(r"\d{10}", phone):
+        logging.error("test texts: phone must be exactly 10 digits")
+        return 0
+    if not config.get("supabase_url") or not config.get("supabase_service_key"):
+        logging.error("test texts: Supabase is not configured")
+        return 0
+    rows = supabase_request(
+        config, "GET",
+        f"/rest/v1/subscribers?select=gateway_email,thresholds,active&phone_number=eq.{phone}",
+    ) or []
+    if not rows:
+        logging.error("test texts: no subscriber with number %s", mask_phone(phone))
+        return 0
+    sub = rows[0]
+    if not sub.get("active"):
+        logging.warning("test texts: subscriber %s is inactive; sending the test anyway", mask_phone(phone))
+
+    units, failed_sources, _ = fetch_all_units()
+    priced = [u for u in units if u.get("price") is not None]
+    if not priced:
+        logging.error("test texts: no listings available to build a test from")
+        return 0
+    thresholds = sub.get("thresholds") or {}
+
+    def qualifies(u):
+        key = threshold_bed_key(u.get("bedrooms"))
+        limit = thresholds.get(key) if key is not None else None
+        return limit is not None and u["price"] < limit
+
+    # Prefer listings this subscriber would really be texted about; fall back
+    # to the cheapest overall so the test still runs if nothing qualifies today.
+    picks = sorted((u for u in priced if qualifies(u)), key=lambda u: u["price"])[:TEST_SMS_COUNT]
+    if not picks:
+        logging.info("test texts: nothing under this subscriber's ceilings today, using cheapest listings")
+        picks = sorted(priced, key=lambda u: u["price"])[:TEST_SMS_COUNT]
+
+    sent = 0
+    with timed("test.send"):
+        server = open_smtp(config)
+        try:
+            for u in picks:
+                send_sms(config, "TEST: " + format_sms(u), recipients=[sub["gateway_email"]], server=server)
+                sent += 1
+        finally:
+            try:
+                server.quit()
+            except Exception:
+                pass
+    logging.info("sent %d test text(s) to %s", sent, mask_phone(phone))
+    return sent
+
+
 def main():
+    test_phone = os.environ.get("TEST_SMS_PHONE", "").strip()
+    if test_phone:
+        send_test_texts(load_config(), test_phone)
+        return
+
     now_local = datetime.now(LOCAL_TZ)
     force_run = os.environ.get("FORCE_RUN", "").lower() == "true"
     if not force_run and not (ACTIVE_START_HOUR <= now_local.hour < ACTIVE_END_HOUR):
@@ -569,30 +671,8 @@ def main():
 
     config = load_config()
 
-    # The four sources are independent, so fetch them concurrently. Results are
-    # merged in this fixed order to keep unit ordering identical to before.
-    fetchers = [
-        ("stuytown", lambda: fetch_units().get("unitModels", [])),
-        ("dwtnbk", fetch_dwtnbk_units),
-        ("lefrak", fetch_lefrak_units),
-        ("rose", fetch_rose_units),
-    ]
-    def timed_fetch(name, fn):
-        with timed(f"fetch.{name}"):
-            return fn()
-
-    failed_sources = set()
-    units = []
-    with timed("fetch.total"), ThreadPoolExecutor(max_workers=len(fetchers)) as pool:
-        futures = [(name, pool.submit(timed_fetch, name, fn)) for name, fn in fetchers]
-        for name, fut in futures:
-            try:
-                units += fut.result()
-            except Exception as e:
-                logging.error("%s fetch failed: %s", name, e)
-                failed_sources.add(name)
-
-    if len(failed_sources) == len(fetchers):
+    units, failed_sources, n_sources = fetch_all_units()
+    if len(failed_sources) == n_sources:
         logging.error("all sources failed, nothing to do this run")
         return
 
