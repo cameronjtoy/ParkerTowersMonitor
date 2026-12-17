@@ -293,8 +293,28 @@ def supabase_request(config, method, path, body=None, extra_headers=None):
         return json.loads(raw) if raw else None
 
 
+# Listings page linked from each text, by property name. A key matches the
+# name exactly or as "<key> (<building>)", so "LeFrak City" covers
+# "LeFrak City (Singapore)" and the other LeFrak buildings.
+# Only pages known to be right are listed: a property with no entry gets a
+# text without a link rather than a link to the wrong building's site.
+LISTING_PAGE_URLS = {
+    "Parker Towers": "https://www.parkertowers.com/nyc-apartments-for-rent",
+    "Miramar": "https://rentmiramar.com",
+    "DWTN Brooklyn": "https://dwtnbk.com",
+    "LeFrak City": LEFRAK_PAGE_URL,
+}
+
+
+def listing_page_url(property_name):
+    for key, url in LISTING_PAGE_URLS.items():
+        if property_name == key or property_name.startswith(key + " ("):
+            return url
+    return None
+
+
 def format_sms(u):
-    """e.g. 'Parker Towers 12F: 2BD, 850sqft, $2450/mo'
+    """e.g. 'Parker Towers 12F: 2BD, 850sqft, $2450/mo https://www.parkertowers.com/nyc-apartments-for-rent'
 
     Bedroom count and size are omitted when the source doesn't provide them
     (e.g. sqft is None for the scraped single-building sites). Kept pure ASCII:
@@ -309,7 +329,9 @@ def format_sms(u):
     if u.get("sqft"):
         details.append(f"{u['sqft']}sqft")
     details.append(f"${u.get('price')}/mo")
-    return f"{property_name} {u.get('unitNumber')}: {', '.join(details)}"
+    text = f"{property_name} {u.get('unitNumber')}: {', '.join(details)}"
+    url = listing_page_url(property_name)
+    return f"{text} {url}" if url else text
 
 
 def threshold_bed_key(bedrooms):
