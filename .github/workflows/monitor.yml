@@ -11,8 +11,8 @@ on:
         description: 'Bypass the 6-10am active window (for manual testing)'
         type: boolean
         default: false
-      test_sms_phone:
-        description: 'Send 3 TEST texts to this subscriber (10 digits) instead of a normal run'
+      test_recipient:
+        description: 'Send 3 TEST alerts to this subscriber (email, or 10-digit phone for a text row) instead of a normal run'
         type: string
         default: ''
 
@@ -40,5 +40,5 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           FORCE_RUN: ${{ github.event.inputs.force_run }}
-          TEST_SMS_PHONE: ${{ github.event.inputs.test_sms_phone }}
+          TEST_RECIPIENT: ${{ github.event.inputs.test_recipient }}
         run: python3 monitor.py

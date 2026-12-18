@@ -2,7 +2,7 @@
 
 Checks the shared availability feed for Stuyvesant Town / Parker Towers /
 Kips Bay Court / Peter Cooper Village every 15 minutes (6–10am ET daily),
-texts + emails on any unit under a price threshold, and publishes live
+emails subscribers about any unit under their price ceilings, and publishes live
 availability to a GitHub Pages site backed by Supabase.
 
 ## Architecture
@@ -29,12 +29,16 @@ actually keeps this on schedule.
 1. Create a free project (or use an existing one).
 2. Open **SQL Editor** and run, in order: `supabase/schema.sql`,
    `supabase/subscribers_schema.sql`, `supabase/app_settings_schema.sql`,
-   `supabase/subscribers_lockdown.sql`, `supabase/building_suggestions_schema.sql`
-   and `supabase/housing_price_history_schema.sql`. `subscribers_lockdown.sql`
-   is what keeps phone numbers private: the anon key can't touch the
-   `subscribers` table directly, only the password-checked functions it defines.
+   `supabase/subscribers_lockdown.sql`, `supabase/email_alerts.sql`,
+   `supabase/building_suggestions_schema.sql` and
+   `supabase/housing_price_history_schema.sql`. The lockdown and email files
+   keep subscribers private: the anon key can't touch the `subscribers` table
+   directly, only the password-checked email signup functions they define.
    Set the signup password with
    `insert into app_settings values ('signup_password', '...')`.
+   Alerts go out by email. Text alerts (via carrier email-to-text gateways) are
+   owner-only: add your own row with your phone number and carrier gateway
+   address, then `update subscribers set sms_allowed = true where phone_number = '...'`.
 3. From **Settings > API**, copy the Project URL, the `anon` `public` key,
    and the `service_role` key (**secret**).
 

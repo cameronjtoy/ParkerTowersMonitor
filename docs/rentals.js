@@ -1,25 +1,9 @@
-// Rentals page (index.html): live listings, today's summary, text signup and
+// Rentals page (index.html): live listings, today's summary, email alert signup and
 // building suggestions. Helpers (supabaseClient, fmtPrice, etDay, ...) are in common.js.
 
 let rentalListings = [];
 const rentalPriceOptions = ['All', `Under $${PRICE_THRESHOLD}`, 'Under $5000', '$5000+'];
 let rentalState = { property:'All', priceBand:'All', showDelisted:false };
-
-// Carrier names for the dropdown. The gateway domain is derived server-side by
-// carrier_gateway_domain() in supabase/subscribers_lockdown.sql -- keep both in sync.
-const CARRIER_GATEWAYS = {
-  'AT&T': 'txt.att.net',
-  'Verizon': 'vtext.com',
-  'T-Mobile': 'tmomail.net',
-  'Mint Mobile': 'tmomail.net',
-  'Metro by T-Mobile': 'mymetropcs.com',
-  'Boost Mobile': 'sms.myboostmobile.com',
-  'Cricket Wireless': 'sms.cricketwireless.net',
-  'US Cellular': 'email.uscc.net',
-  'Google Fi': 'msg.fi.google.com',
-  'Visible': 'vtext.com',
-  'Xfinity Mobile': 'vtext.com',
-};
 
 // The signup password is checked server-side on every subscriber call (see
 // supabase/subscribers_lockdown.sql), so it's kept for this tab's session
@@ -50,23 +34,21 @@ async function subscriberRpc(fn, args){
     lockSignup('The password has changed — enter it again.');
     return null;
   }
+  if(data && data.status === 'address_in_use'){
+    showSignupMsg("That address can't be used for email alerts.", false);
+    return null;
+  }
   return data;
 }
 
-function populateCarrierOptions(){
-  const select = document.getElementById('carrierInput');
-  Object.keys(CARRIER_GATEWAYS).forEach(name=>{
-    const opt = document.createElement('option');
-    opt.value = name;
-    opt.textContent = name;
-    select.appendChild(opt);
-  });
+function normalizeEmail(raw){
+  return raw.trim().toLowerCase();
 }
 
-function normalizePhone(raw){
-  let digits = raw.replace(/\D/g, '');
-  if(digits.length === 11 && digits.startsWith('1')) digits = digits.slice(1);
-  return digits;
+// Same shape the server accepts (supabase/email_alerts.sql _clean_email);
+// the server is what actually enforces it.
+function looksLikeEmail(email){
+  return email.length <= 254 && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email);
 }
 
 function showSignupMsg(text, ok){
@@ -79,15 +61,14 @@ function showSignupMsg(text, ok){
 // monitor.py's threshold_bed_key (min(bedrooms, 3)).
 const THRESHOLD_FIELDS = { '0': 'thresholdStudio', '1': 'threshold1bd', '2': 'threshold2bd', '3': 'threshold3bd' };
 
-// Pre-fill carrier + existing thresholds when a returning number is entered,
+// Pre-fill existing thresholds when a returning email is entered,
 // so editing (e.g. changing just the 2BD ceiling) doesn't blank out the
 // other bed counts -- the save below overwrites the whole thresholds object.
 async function loadExistingSettings(){
-  const phone = normalizePhone(document.getElementById('phoneInput').value);
-  if(phone.length !== 10) return;
-  const data = await subscriberRpc('get_subscriber_settings', { p_phone: phone });
+  const email = normalizeEmail(document.getElementById('emailInput').value);
+  if(!looksLikeEmail(email)) return;
+  const data = await subscriberRpc('get_email_settings', { p_email: email });
   if(!data || !data.found) return;
-  if(data.carrier) document.getElementById('carrierInput').value = data.carrier;
   Object.entries(THRESHOLD_FIELDS).forEach(([bedKey, inputId])=>{
     const val = (data.thresholds || {})[bedKey];
     document.getElementById(inputId).value = val != null ? val : '';
@@ -108,14 +89,9 @@ function readThresholds(){
 }
 
 async function subscribe(){
-  const phone = normalizePhone(document.getElementById('phoneInput').value);
-  const carrier = document.getElementById('carrierInput').value;
-  if(phone.length !== 10){
-    showSignupMsg('Enter a valid 10-digit US phone number.', false);
-    return;
-  }
-  if(!carrier){
-    showSignupMsg('Select a carrier.', false);
+  const email = normalizeEmail(document.getElementById('emailInput').value);
+  if(!looksLikeEmail(email)){
+    showSignupMsg('Enter a valid email address.', false);
     return;
   }
   const thresholds = readThresholds();
@@ -123,25 +99,23 @@ async function subscribe(){
     showSignupMsg('Set a max price for at least one bedroom count.', false);
     return;
   }
-  // The gateway address is derived server-side from the carrier name.
-  const data = await subscriberRpc('subscribe_number', { p_phone: phone, p_carrier: carrier, p_thresholds: thresholds });
+  const data = await subscriberRpc('subscribe_email', { p_email: email, p_thresholds: thresholds });
   if(!data) return;
-  showSignupMsg("You're subscribed — texts start on the next check.", true);
-  document.getElementById('phoneInput').value = '';
-  document.getElementById('carrierInput').value = '';
+  showSignupMsg("You're subscribed — emails start on the next check.", true);
+  document.getElementById('emailInput').value = '';
   Object.values(THRESHOLD_FIELDS).forEach(id => document.getElementById(id).value = '');
 }
 
 async function unsubscribe(){
-  const phone = normalizePhone(document.getElementById('unsubPhoneInput').value);
-  if(phone.length !== 10){
-    showSignupMsg('Enter a valid 10-digit US phone number to remove.', false);
+  const email = normalizeEmail(document.getElementById('unsubEmailInput').value);
+  if(!looksLikeEmail(email)){
+    showSignupMsg('Enter the email address to remove.', false);
     return;
   }
-  const data = await subscriberRpc('unsubscribe_number', { p_phone: phone });
+  const data = await subscriberRpc('unsubscribe_email', { p_email: email });
   if(!data) return;
   showSignupMsg('Removed, if it was subscribed.', true);
-  document.getElementById('unsubPhoneInput').value = '';
+  document.getElementById('unsubEmailInput').value = '';
 }
 
 async function loadRentalListings(){
@@ -277,7 +251,7 @@ try{ sessionStorage.removeItem('signupUnlocked'); }catch(e){}  // pre-lockdown f
 
 document.getElementById('delistedToggle').onclick = ()=>{ rentalState.showDelisted = !rentalState.showDelisted; renderRentals(); };
 document.getElementById('subscribeBtn').onclick = subscribe;
-document.getElementById('phoneInput').addEventListener('blur', loadExistingSettings);
+document.getElementById('emailInput').addEventListener('blur', loadExistingSettings);
 document.getElementById('unsubscribeBtn').onclick = unsubscribe;
 document.getElementById('unsubscribeToggle').onclick = ()=>{
   const row = document.getElementById('unsubscribeRow');
@@ -311,5 +285,4 @@ async function submitSuggestion(){
 }
 document.getElementById('suggestBtn').onclick = submitSuggestion;
 
-populateCarrierOptions();
 loadRentalListings();
