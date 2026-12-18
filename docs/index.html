@@ -27,8 +27,8 @@
   <section class="tab-panel">
     <div class="signup-panel">
       <div id="signupLocked">
-        <p class="signup-title">Get texted for new listings</p>
-        <p class="signup-sub">Enter the password to add or edit a number.</p>
+        <p class="signup-title">Get emailed about new listings</p>
+        <p class="signup-sub">Enter the password to add or edit an email.</p>
         <div class="signup-row">
           <input type="password" id="signupPasswordInput" placeholder="Password">
           <button id="signupUnlockBtn">Unlock</button>
@@ -36,13 +36,10 @@
         <p class="signup-msg" id="signupLockMsg"></p>
       </div>
       <div id="signupUnlocked" style="display:none;">
-        <p class="signup-title">Get texted for new listings</p>
-        <p class="signup-sub">Add your number and set your own price ceiling per bedroom count — leave a field blank to skip texts for that size.</p>
+        <p class="signup-title">Get emailed about new listings</p>
+        <p class="signup-sub">Add your email and set your own price ceiling per bedroom count — leave a field blank to skip alerts for that size.</p>
         <div class="signup-row">
-          <input type="tel" id="phoneInput" placeholder="Phone number">
-          <select id="carrierInput">
-            <option value="">Carrier…</option>
-          </select>
+          <input type="email" id="emailInput" placeholder="Email address" autocomplete="email" maxlength="254">
         </div>
         <div class="signup-row" style="margin-top:8px;">
           <input type="number" id="thresholdStudio" placeholder="Studio max $" min="0">
@@ -51,12 +48,12 @@
           <input type="number" id="threshold3bd" placeholder="3+BD max $" min="0">
         </div>
         <div class="signup-row" style="margin-top:8px;">
-          <button id="subscribeBtn">Save &amp; text me</button>
+          <button id="subscribeBtn">Save &amp; email me</button>
         </div>
         <p class="signup-msg" id="signupMsg"></p>
-        <span class="signup-toggle" id="unsubscribeToggle">Remove my number</span>
+        <span class="signup-toggle" id="unsubscribeToggle">Remove my email</span>
         <div class="signup-row" id="unsubscribeRow" style="display:none;margin-top:8px;">
-          <input type="tel" id="unsubPhoneInput" placeholder="Phone number to remove">
+          <input type="email" id="unsubEmailInput" placeholder="Email to remove" maxlength="254">
           <button class="secondary" id="unsubscribeBtn">Remove</button>
         </div>
       </div>

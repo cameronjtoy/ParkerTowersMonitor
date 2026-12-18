@@ -280,15 +280,17 @@ def open_smtp(config):
     return server
 
 
-def send_sms(config, body, recipients, server=None):
-    """Send a text via the carrier email gateway.
+def send_sms(config, body, recipients, server=None, subject=""):
+    """Send an alert email: to a carrier gateway (a text) or a normal inbox.
+
+    Carrier gateways need an empty subject; email alerts pass one.
 
     Pass an already-logged-in `server` to reuse one SMTP connection across many
     messages (logging in per message was a notable share of notification
     latency). Without one, a connection is opened and closed just for this send.
     """
     msg = MIMEText(body)
-    msg["Subject"] = ""
+    msg["Subject"] = subject
     msg["From"] = config["gmail_address"]
     msg["To"] = ", ".join(recipients)
     if server is not None:
@@ -372,6 +374,21 @@ def format_sms(u):
     return f"{text} {url}" if url else text
 
 
+def email_subject(u):
+    property_name = (u.get("property") or {}).get("name", "Apartment")
+    return f"New listing: {property_name} {u.get('unitNumber')}"
+
+
+def deliverable(sub):
+    """Email subscribers always; text (carrier gateway) rows only when the owner
+    flagged them sms_allowed -- see supabase/email_alerts.sql."""
+    return sub.get("carrier") == "Email" or bool(sub.get("sms_allowed"))
+
+
+def alert_subject(sub, u):
+    return email_subject(u) if sub.get("carrier") == "Email" else ""
+
+
 def threshold_bed_key(bedrooms):
     # "0" = studio, "3" covers 3+ bedrooms (matches the docs/index.html signup form).
     if bedrooms is None:
@@ -387,7 +404,7 @@ def notify_subscribers_per_threshold(config, units):
         with timed("notify.load_subscribers"):
             subscribers = supabase_request(
                 config, "GET",
-                "/rest/v1/subscribers?select=id,gateway_email,thresholds&active=eq.true",
+                "/rest/v1/subscribers?select=id,gateway_email,thresholds,carrier,sms_allowed&active=eq.true",
             ) or []
     except Exception as e:
         logging.error("fetching subscribers failed: %s", e)
@@ -395,7 +412,7 @@ def notify_subscribers_per_threshold(config, units):
 
     # A subscriber with no thresholds set hasn't configured any bed count yet --
     # nothing to alert them on.
-    subscribers = [s for s in subscribers if s.get("thresholds")]
+    subscribers = [s for s in subscribers if s.get("thresholds") and deliverable(s)]
     if not subscribers:
         return
 
@@ -439,10 +456,10 @@ def notify_subscribers_per_threshold(config, units):
                     if server is None:
                         server = open_smtp(config)
                     try:
-                        send_sms(config, body, recipients=[s["gateway_email"]], server=server)
+                        send_sms(config, body, recipients=[s["gateway_email"]], server=server, subject=alert_subject(s, u))
                     except smtplib.SMTPServerDisconnected:
                         server = open_smtp(config)
-                        send_sms(config, body, recipients=[s["gateway_email"]], server=server)
+                        send_sms(config, body, recipients=[s["gateway_email"]], server=server, subject=alert_subject(s, u))
                 except Exception as e:
                     logging.error(
                         "sms send failed for subscriber %s, unit %s: %s", s["id"], unit_id, e
@@ -590,35 +607,51 @@ def mask_phone(phone):
     return "***-***-" + phone[-4:]
 
 
-def send_test_texts(config, phone):
-    """Send a few "TEST:" texts to one existing subscriber, built from current
+def mask_email(email):
+    local, _, domain = email.partition("@")
+    return (local[:1] + "***@" + domain) if domain else "***"
+
+
+def send_test_alerts(config, recipient):
+    """Send a few "TEST:" alerts to one existing subscriber, built from current
     listings, through the same SMTP path as real alerts.
 
-    Used from the workflow's manual `test_sms_phone` input to check delivery.
-    Writes nothing: no subscriber_notifications rows, no listings sync, so real
-    alerts are unaffected. Only texts numbers already in `subscribers`.
+    `recipient` is a subscriber's email address or (for a text row) their
+    10-digit phone number. Used from the workflow's manual `test_recipient`
+    input. Writes nothing: no subscriber_notifications rows, no listings sync,
+    so real alerts are unaffected. Only sends to rows already in `subscribers`
+    that real alerts would go to.
     """
-    if not re.fullmatch(r"\d{10}", phone):
-        logging.error("test texts: phone must be exactly 10 digits")
+    recipient = recipient.strip()
+    if re.fullmatch(r"\d{10}", recipient):
+        masked = mask_phone(recipient)
+        query = f"phone_number=eq.{recipient}"
+    elif re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", recipient):
+        recipient = recipient.lower()
+        masked = mask_email(recipient)
+        query = f"gateway_email=eq.{urllib.parse.quote(recipient, safe='@')}"
+    else:
+        logging.error("test alerts: recipient must be a 10-digit phone or an email address")
         return 0
     if not config.get("supabase_url") or not config.get("supabase_service_key"):
-        logging.error("test texts: Supabase is not configured")
+        logging.error("test alerts: Supabase is not configured")
         return 0
     rows = supabase_request(
         config, "GET",
-        f"/rest/v1/subscribers?select=gateway_email,thresholds,active&phone_number=eq.{phone}",
+        f"/rest/v1/subscribers?select=gateway_email,thresholds,active,carrier,sms_allowed&{query}",
     ) or []
+    rows = [r for r in rows if deliverable(r)]
     if not rows:
-        logging.error("test texts: no subscriber with number %s", mask_phone(phone))
+        logging.error("test alerts: no subscriber %s that alerts are sent to", masked)
         return 0
     sub = rows[0]
     if not sub.get("active"):
-        logging.warning("test texts: subscriber %s is inactive; sending the test anyway", mask_phone(phone))
+        logging.warning("test alerts: subscriber %s is inactive; sending the test anyway", masked)
 
     units, failed_sources, _ = fetch_all_units()
     priced = [u for u in units if u.get("price") is not None]
     if not priced:
-        logging.error("test texts: no listings available to build a test from")
+        logging.error("test alerts: no listings available to build a test from")
         return 0
     thresholds = sub.get("thresholds") or {}
 
@@ -627,11 +660,11 @@ def send_test_texts(config, phone):
         limit = thresholds.get(key) if key is not None else None
         return limit is not None and u["price"] < limit
 
-    # Prefer listings this subscriber would really be texted about; fall back
+    # Prefer listings this subscriber would really be alerted about; fall back
     # to the cheapest overall so the test still runs if nothing qualifies today.
     picks = sorted((u for u in priced if qualifies(u)), key=lambda u: u["price"])[:TEST_SMS_COUNT]
     if not picks:
-        logging.info("test texts: nothing under this subscriber's ceilings today, using cheapest listings")
+        logging.info("test alerts: nothing under this subscriber's ceilings today, using cheapest listings")
         picks = sorted(priced, key=lambda u: u["price"])[:TEST_SMS_COUNT]
 
     sent = 0
@@ -639,21 +672,24 @@ def send_test_texts(config, phone):
         server = open_smtp(config)
         try:
             for u in picks:
-                send_sms(config, "TEST: " + format_sms(u), recipients=[sub["gateway_email"]], server=server)
+                subject = alert_subject(sub, u)
+                send_sms(config, "TEST: " + format_sms(u), recipients=[sub["gateway_email"]], server=server,
+                         subject=("TEST: " + subject) if subject else "")
                 sent += 1
         finally:
             try:
                 server.quit()
             except Exception:
                 pass
-    logging.info("sent %d test text(s) to %s", sent, mask_phone(phone))
+    logging.info("sent %d test alert(s) to %s", sent, masked)
     return sent
 
 
 def main():
-    test_phone = os.environ.get("TEST_SMS_PHONE", "").strip()
-    if test_phone:
-        send_test_texts(load_config(), test_phone)
+    # TEST_SMS_PHONE is the input's old name, still honored.
+    test_recipient = (os.environ.get("TEST_RECIPIENT") or os.environ.get("TEST_SMS_PHONE") or "").strip()
+    if test_recipient:
+        send_test_alerts(load_config(), test_recipient)
         return
 
     now_local = datetime.now(LOCAL_TZ)

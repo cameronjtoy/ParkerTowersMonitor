@@ -15,9 +15,11 @@ alter table subscribers enable row level security;
 
 -- Deliberately NO policies for anon/authenticated: the table is not directly
 -- readable or writable with the public anon key. The site reaches it only
--- through the password-checked functions in subscribers_lockdown.sql (run that
--- file after this one and app_settings_schema.sql). monitor.py uses the
--- service_role key, which bypasses RLS.
+-- through the password-checked functions in subscribers_lockdown.sql and
+-- email_alerts.sql (run those after this one and app_settings_schema.sql).
+-- monitor.py uses the service_role key, which bypasses RLS. Since
+-- email_alerts.sql, the site signs people up by email; carrier text rows are
+-- only sent to when flagged sms_allowed.
 --
 -- (An earlier version created a `for all ... using (true)` policy here. FOR ALL
 -- includes SELECT, so it exposed every phone number; subscribers_lockdown.sql
